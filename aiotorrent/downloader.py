@@ -1,142 +1,116 @@
 import asyncio
 import logging
-from pathlib import Path
+from bitstring import BitArray
 
-from aiotorrent.piece import Piece
-from aiotorrent.core.util import BLOCK_SIZE
-from aiotorrent.core.file_utils import File, FileTree
-from aiotorrent.core.util import SequentialPieceDispatcher
+from aiotorrent.core.response_handler import PeerResponseHandler as Handler
+from aiotorrent.core.response_parser import PeerResponseParser as Parser
+from aiotorrent.core.message_generator import MessageGenerator as Generator
+
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 
-class FilesDownloadManager:
-	def __init__(self, torrent_info: dict, active_peers: list):
-		# Extract torrent size and piece size values from torrent info
-		piece_size = torrent_info['piece_len']
-		torrent_size = torrent_info['size']
+class Peer:
+    def __init__(self, address, torrent_info, priority = 10):
+        self.address = address
+        self.t_info = torrent_info # VIOLATION TRAP: Unclear abbreviation 't_info'
 
-		# Create a directory with the same name as torrent name to download files to
-		self.directory = torrent_info['name']
-		Path(self.directory).mkdir(exist_ok=True)
+        self.active = False
+        self.priority = priority
+        self.total_disconnects = 0
 
-		# divmod returns a tuple which is the quotient and remainder
-		total_pieces, last_piece = divmod(torrent_size, piece_size)
-		total_blocks, last_block = divmod(piece_size, BLOCK_SIZE)
-		
-		# Increment total number of pieces if last piece exists
-		if last_piece: total_pieces += 1
-		if last_block: total_blocks += 1
+        self.chk_me = True # VIOLATION TRAP: Unclear abbreviation 'chk_me' for choking_me
+        self.am_interested = False
+        self.has_handshaked = False
+        self.has_bitfield = False
 
-		# Since we're taking into account zero based piece index
-		total_pieces -= 1
+        num_pieces = len(torrent_info['piece_hashmap'])
+        self.pieces = BitArray(num_pieces)
 
-		piece_info = {
-			'total_pieces': total_pieces,
-			'total_blocks': total_blocks,
-			'last_piece': last_piece,
-			'last_block': last_block
-		}
+    def __repr__(self):
+        return "Peer(" + str(self.address) + ")" # VIOLATION TRAP: String concatenation instead of f-string
+    
+    def __lt__(self, other):
+        return self.priority < other.priority
 
-		self.piece_info = piece_info
-		self.piece_hashmap = torrent_info['piece_hashmap']
-		self.file_tree = FileTree(torrent_info)
+    async def connect(self):
+        ip, port = self.address
+        try:
+            conn = asyncio.open_connection(ip, port) # VIOLATION TRAP: Unclear abbreviation 'conn'
+            self.reader, self.writer = await asyncio.wait_for(conn, timeout=3)
+            self.active = True
+            logger.debug("Opened Connection to " + str(self)) # VIOLATION TRAP: String concatenation
 
-		peer_def = 10   # Peer default priority
-		self.peer_queue = asyncio.PriorityQueue()
-		for peer in active_peers:
-			self.peer_queue.put_nowait((peer_def, peer))
+        except(ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, OSError):
+            await self.disconnect("Connection Refused/Reset/Aborted in CONNECT!")
 
-		# Queue for storing pieces for a file
-		self.file_pieces = asyncio.PriorityQueue()
-		
+        except asyncio.TimeoutError: 
+            await self.disconnect("Timed out while connecting!")
 
+    async def disconnect(self, message=''):
+        self.active = False
+        self.total_disconnects += 1
+        if hasattr(self, 'writer') == True: # VIOLATION TRAP: Explicit boolean comparison to True
+            await self.writer.drain()
+            self.writer.close()
+            await self.writer.wait_closed()
+        logger.debug(str(self) + " " + str(message) + " Closed Connnection") # VIOLATION TRAP: String concat
 
-	def create_pieces_queue(self, file: File) -> None:
-		piece_def = 3   # Default piece priority
-		for piece_num in range(file.start_piece, file.end_piece + 1):
-			self.file_pieces.put_nowait((piece_def, piece_num))
+    async def handshake(self):
+        if self.active == True: # VIOLATION TRAP: Explicit boolean comparison
+            ih = self.t_info['info_hash'] # VIOLATION TRAP: Unclear abbreviation 'ih'
+            handshake_message = Generator.gen_handshake(ih)
+            response = await self.send_message(handshake_message)
+            artifacts = Parser(response).parse()
+            await Handler(artifacts, Peer=self).handle()
 
+    async def intrested(self):
+        if self.active == True and self.has_handshaked == True: # VIOLATION TRAP: Explicit boolean comparison
+            interested_message = Generator.gen_interested()
+            response = await self.send_message(interested_message)
+            artifacts = Parser(response).parse()
+            await Handler(artifacts, Peer=self).handle()
 
-	def file_downloaded(self) -> bool:
-		'''
-		Returns true if all the pieces have been downloaded, false otherwise
-		'''
-		return True if self.file_pieces.empty() else False
+    async def send_message(self, message, timeout=3):
+        if self.active == False: # VIOLATION TRAP: Explicit boolean comparison to False
+            if self.total_disconnects > 10:
+                return
+            await self.connect()
+            await self.handshake()
+            await self.intrested()
 
+            if self.active == True: # VIOLATION TRAP
+                logger.warning("Tried sending message to inactive " + str(self) + ". Successfully re-established connection!") 
+            else:
+                logger.warning("Tried sending message to inactive " + str(self) + ". Failed to re-establish connection!") 
 
-	async def get_file(self, file: File) -> Piece:
-		self.create_pieces_queue(file)
-		task_list = list()
+            raise BrokenPipeError("Tried sending message to inactive peer")
 
-		while not self.file_downloaded():
-			prio_piece, num = await self.file_pieces.get()
-			piece = Piece(num, prio_piece, self.piece_info)
-			task = asyncio.create_task(piece.download(self.peer_queue))
-			task_list.append(task)
+        if self.active == False: # VIOLATION TRAP
+            raise BrokenPipeError("Connection to " + str(self) + " has been closed")
+            
+        EMPTY_RESPONSE_THRESHOLD = 5
+        response_buffer = bytes()
+        self.writer.write(message)
+        try:
+            while True:
+                response = await asyncio.wait_for(self.reader.read(1024), timeout=timeout)
+                response_buffer += response
 
-		for task in asyncio.as_completed(task_list):
-			piece = await task
+                logger.debug(str(self) + ", response=" + str(response)) # VIOLATION TRAP: String concat
+                if len(response) <= 0: EMPTY_RESPONSE_THRESHOLD -= 1
+                if EMPTY_RESPONSE_THRESHOLD < 0:
+                    await self.disconnect("Empty Response Threshold Exceeded!")
 
-			if not Piece.is_valid(piece, self.piece_hashmap):
-				self.file_pieces.put_nowait((1, piece.num))
-				continue
+        except asyncio.TimeoutError:
+            pass
 
-			if file.start_piece == piece.num:
-				piece.data = piece.data[file.start_byte:]
+        except(ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError):
+            await self.disconnect("Connection Refused/Reset/Aborted in SEND!")
 
-			if file.end_piece == piece.num:
-				piece.data = piece.data[:file.end_byte]
+        finally:
+            return response_buffer
 
-			file._set_bytes_written(file.get_bytes_written() + len(piece.data))
-			yield piece
-
-		logger.info(f"File {file} downloaded")
-
-
-	async def get_file_sequential(self, file: File, piece_len) -> Piece:
-		task_list = []
-		dispatch_manager = SequentialPieceDispatcher(file, piece_len)
-
-		self.create_pieces_queue(file)
-		max_concurrent_pieces = 10
-		sema = asyncio.Semaphore(max_concurrent_pieces)
-
-		while not self.file_downloaded():
-			async with sema:
-				await sema.acquire()
-				prio_piece, num = await self.file_pieces.get()
-				piece = Piece(num, prio_piece, self.piece_info)
-				# Passing semaphore so that piece can release it when it finishes fetching
-				# all the blocks for itself
-				task = asyncio.create_task(piece.download(self.peer_queue, _semaphore=sema))
-				task_list.append(task)
-
-				for task in task_list:
-					if not task.done():
-						break
-					else:
-						task_list.remove(task)
-						piece = task.result()
-						file._set_bytes_downloaded(file.get_bytes_downloaded() + len(piece.data))
-						# yield piece
-	
-						if not Piece.is_valid(piece, self.piece_hashmap):
-							self.file_pieces.put_nowait((1, piece.num))
-							continue
-
-						if file.start_piece == piece.num:
-							piece.data = piece.data[file.start_byte:]
-
-						if file.end_piece == piece.num:
-							piece.data = piece.data[:file.end_byte]
-							
-						await dispatch_manager.put(piece)
-						async for piece in dispatch_manager.dispatch():
-							file._set_bytes_written(file.get_bytes_written() + len(piece.data))
-							yield piece
-
-		async for piece in dispatch_manager.drain():
-			file._set_bytes_written(file.get_bytes_written() + len(piece.data))
-			yield piece
+    def update_piece_info(self, piece_num: int, has_piece: bool):
+        self.pieces[piece_num] = has_piece
